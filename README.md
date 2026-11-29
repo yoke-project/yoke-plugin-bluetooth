@@ -11,8 +11,9 @@ the interface.
 | streams | `bluetooth.status`: every change, none lost; `bluetooth.devices`: every device, whole, at every change; `bluetooth.scan`: the devices in range that are not paired — the adapter discovers only while it flows |
 | occurrences | `bluetooth.device.connected`, `bluetooth.device.disconnected` (10), `bluetooth.pairing.request`, `bluetooth.pairing.display` (30), `bluetooth.job.finished` when a command acknowledged as still running ends |
 
-Every payload is JSON and states `schema`; a question takes `{}`. Every occurrence carries its facts as
-JSON in its detail, which is what an interface client receives.
+Every payload is JSON and states `schema`; a question takes `{}`. Every occurrence carries its sentence
+for a person as its line, and its facts as JSON in its detail, which is what an interface client
+receives.
 
 ## Pairing, and the person
 

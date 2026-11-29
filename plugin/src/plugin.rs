@@ -400,12 +400,12 @@ impl Bt {
         let mut first = Ok(());
         for (address, alias) in now.iter().filter(|(a, _)| !before.contains_key(*a)) {
             let line = format!("{alias} ({address}) connected");
-            let detail = json!({ "schema": SCHEMA, "line": line, "address": address, "alias": alias });
+            let detail = json!({ "schema": SCHEMA, "address": address, "alias": alias });
             first = first.and(u.report(CONNECTED, 10, &line, detail).await);
         }
         for (address, alias) in before.iter().filter(|(a, _)| !now.contains_key(*a)) {
             let line = format!("{alias} ({address}) disconnected");
-            let detail = json!({ "schema": SCHEMA, "line": line, "address": address, "alias": alias });
+            let detail = json!({ "schema": SCHEMA, "address": address, "alias": alias });
             first = first.and(u.report(DISCONNECTED, 10, &line, detail).await);
         }
         first
@@ -500,8 +500,6 @@ impl Bt {
                     Kind::DisplayPin { .. } => (PAIRING_DISPLAY, format!("type the PIN shown on {address}")),
                     Kind::DisplayPasskey { .. } => (PAIRING_DISPLAY, format!("type the passkey shown on {address}")),
                 };
-                let mut detail = detail;
-                detail["line"] = json!(line);
                 let mut first = u.report(occurrence, 30, &line, detail).await;
                 if answers {
                     let me = self.clone();
@@ -635,7 +633,7 @@ pub async fn handle(u: &impl Acts, event: &Event, bt: &Arc<Bt>) -> Result<(), yo
                         Ok(line) => (line, 10),
                         Err(e) => (format!("{}: {}", code(&e), message(&e)), 50),
                     };
-                    let detail = json!({ "schema": SCHEMA, "line": line, "command": c.r#type, "command_id": c.id });
+                    let detail = json!({ "schema": SCHEMA, "command": c.r#type, "command_id": c.id });
                     u.report(JOB_FINISHED, severity, &line, detail).await
                 }
             };

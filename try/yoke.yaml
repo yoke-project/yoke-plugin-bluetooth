@@ -2,7 +2,7 @@ model: 1
 id: com.yoke.bluetooth-try
 version: 0.1.0
 arch: x86_64
-core: ">=0.15.0"
+core: ">=0.18.0"
 units:
   bluetooth:
     kind: plugin
