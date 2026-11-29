@@ -10,7 +10,7 @@ publish = false
 slint = "~1.18"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 serde_json = "1"
-yoke-sdk = "=0.10.0"
+yoke-sdk = "=0.11.0"
 
 [build-dependencies]
 slint-build = "~1.18"

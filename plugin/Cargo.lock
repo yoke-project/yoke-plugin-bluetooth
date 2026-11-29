@@ -68,7 +68,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "bluetooth"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -1211,9 +1211,9 @@ dependencies = [
 
 [[package]]
 name = "yoke-proto"
-version = "0.6.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5d9d560d69b105dd6d556463aca16948875192a6ecb38fd38f6fb33a76d8ad7"
+checksum = "a0ffcd292b3a164167192fcd1cc32fe4079d47d9ad3da9489630afe9c470372d"
 dependencies = [
  "prost",
  "prost-types",
@@ -1223,9 +1223,9 @@ dependencies = [
 
 [[package]]
 name = "yoke-sdk"
-version = "0.8.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3ec4dbb237cd85b4dc0a217cbda22417195046c2168094033afca6b093cc0fa"
+checksum = "17b04921cd56a8cb66847b368c28767645d2d46ac9999b8b967b1ee360a336e1"
 dependencies = [
  "hyper-util",
  "prost",

@@ -382,10 +382,10 @@ async fn events(c: Ctx) {
             Ok(Some(sub)) => match sub.carries {
                 Some(Carries::Event(e)) => {
                     let detail: Value = serde_json::from_slice(&e.detail).unwrap_or(Value::Null);
-                    let line = detail["line"].as_str().map(str::to_string).unwrap_or_else(|| {
+                    let line = if !e.line.is_empty() { e.line.clone() } else {
                         let d = detail.to_string();
                         if d.len() > 160 { format!("{}…", &d[..160]) } else { d }
-                    });
+                    };
                     let class = if e.occurrence.is_empty() { String::new() } else { format!(" {}", e.occurrence) };
                     log(&c, format!("event    {} {}{class} [{}] {line}", e.seq, e.r#type, e.severity));
                     if e.occurrence == "bluetooth.job.finished" {
