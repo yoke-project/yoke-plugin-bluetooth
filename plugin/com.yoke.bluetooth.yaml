@@ -15,6 +15,9 @@ commands:
   - id: bluetooth.trust
   - id: bluetooth.forget
   - id: bluetooth.pairing.answer
+  - id: bluetooth.pair.cancel
+  - id: bluetooth.adapter.set
+  - id: bluetooth.device.set
 queries:
   - id: bluetooth.status
   - id: bluetooth.adapters
@@ -56,6 +59,15 @@ capabilities:
   - name: command.bluetooth.pairing.answer.accept
     governs:
       command: bluetooth.pairing.answer
+  - name: command.bluetooth.pair.cancel.accept
+    governs:
+      command: bluetooth.pair.cancel
+  - name: command.bluetooth.adapter.set.accept
+    governs:
+      command: bluetooth.adapter.set
+  - name: command.bluetooth.device.set.accept
+    governs:
+      command: bluetooth.device.set
   - name: stream.bluetooth.status.publish
     governs:
       stream: bluetooth.status

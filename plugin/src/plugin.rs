@@ -13,6 +13,9 @@
 //!   reported as `bluetooth.pairing.display`, and needs no answer.
 //! - **Discovery runs while `bluetooth.scan` flows**, and stops when it stops: a radio scanning for nobody
 //!   is a battery spent for nothing.
+//! - **A device states the services it offers**, each by its UUID and, where it is one a person knows —
+//!   an audio sink, a headset, an input device — by a short name, which `bluetooth.connect` and
+//!   `bluetooth.disconnect` take as `profile` to connect that one alone.
 //! - **Every occurrence carries its facts as JSON in its detail**, which is what an interface client
 //!   receives; the line is for the log. A PIN an answer carries is handed to BlueZ and written nowhere.
 
@@ -27,7 +30,7 @@ use serde_json::{json, Value};
 use tokio::sync::oneshot;
 use yoke_sdk::plugin::{Capability, Command, Declaration, Event, Object, Outcome, Question, Severity, Stream, Unit};
 
-use crate::backend::{Adapter, Ask, BluetoothBackend, BtError, Device, Kind, Reply};
+use crate::backend::{Adapter, AdapterChange, Ask, BluetoothBackend, BtError, Device, DeviceChange, Kind, Reply};
 
 pub const PLUGIN: &str = "com.yoke.bluetooth";
 pub const SCHEMA: u32 = 1;
@@ -44,7 +47,11 @@ pub const DISCONNECT: &str = "bluetooth.disconnect";
 pub const TRUST: &str = "bluetooth.trust";
 pub const FORGET: &str = "bluetooth.forget";
 pub const ANSWER: &str = "bluetooth.pairing.answer";
-pub const COMMANDS: [&str; 7] = [POWER, PAIR, CONNECT, DISCONNECT, TRUST, FORGET, ANSWER];
+pub const PAIR_CANCEL: &str = "bluetooth.pair.cancel";
+pub const ADAPTER_SET: &str = "bluetooth.adapter.set";
+pub const DEVICE_SET: &str = "bluetooth.device.set";
+pub const COMMANDS: [&str; 10] =
+    [POWER, PAIR, CONNECT, DISCONNECT, TRUST, FORGET, ANSWER, PAIR_CANCEL, ADAPTER_SET, DEVICE_SET];
 
 /// The devices in range that are not paired, while it flows; discovery runs as long.
 pub const SCAN: &str = "bluetooth.scan";
@@ -159,6 +166,99 @@ pub struct AddressInput {
     pub address: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectInput {
+    pub address: String,
+    /// One service alone: a name of [`SERVICES`], or a UUID.
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdapterSetInput {
+    pub adapter: Option<String>,
+    pub alias: Option<String>,
+    pub discoverable: Option<bool>,
+    pub discoverable_timeout: Option<u32>,
+    pub pairable: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceSetInput {
+    pub address: String,
+    pub alias: Option<String>,
+    pub trusted: Option<bool>,
+    pub blocked: Option<bool>,
+}
+
+/// The longest name Bluetooth carries, in bytes.
+pub const ALIAS_MAX: usize = 248;
+/// The longest an adapter may be made discoverable for at once: a day. 0 is as long as it is.
+pub const DISCOVERABLE_MAX: u32 = 86_400;
+
+fn alias(a: &str) -> Result<String, Error> {
+    let a = a.trim();
+    if a.len() > ALIAS_MAX || a.chars().any(char::is_control) {
+        return Err(Error::Invalid(format!("an alias is {ALIAS_MAX} bytes at most, with no control characters")));
+    }
+    Ok(a.to_string())
+}
+
+/// The services a person knows, by the short name the Plugin gives them and the 16 bits of their UUID
+/// on Bluetooth's base.
+pub const SERVICES: [(&str, u16); 25] = [
+    ("serial", 0x1101),
+    ("dun", 0x1103),
+    ("obex-push", 0x1105),
+    ("obex-ftp", 0x1106),
+    ("hsp-hs", 0x1108),
+    ("a2dp-source", 0x110a),
+    ("a2dp-sink", 0x110b),
+    ("avrcp-target", 0x110c),
+    ("a2dp", 0x110d),
+    ("avrcp", 0x110e),
+    ("hsp-ag", 0x1112),
+    ("panu", 0x1115),
+    ("nap", 0x1116),
+    ("gn", 0x1117),
+    ("hfp-hf", 0x111e),
+    ("hfp-ag", 0x111f),
+    ("hid", 0x1124),
+    ("pbap", 0x112f),
+    ("map", 0x1132),
+    ("pnp", 0x1200),
+    ("gap", 0x1800),
+    ("gatt", 0x1801),
+    ("device-info", 0x180a),
+    ("battery", 0x180f),
+    ("hog", 0x1812),
+];
+
+const BASE: &str = "-0000-1000-8000-00805f9b34fb";
+
+/// The short name of a service, from its UUID; `None` for one of a vendor's own.
+pub fn service_name(uuid: &str) -> Option<&'static str> {
+    let u = uuid.to_ascii_lowercase();
+    let short = u.strip_prefix("0000")?.strip_suffix(BASE)?;
+    let n = u16::from_str_radix(short, 16).ok()?;
+    SERVICES.iter().find(|(_, s)| *s == n).map(|(name, _)| *name)
+}
+
+/// A service's UUID, from its short name or its UUID.
+fn service_uuid(profile: &str) -> Result<String, Error> {
+    let p = profile.trim().to_ascii_lowercase();
+    if let Some((_, n)) = SERVICES.iter().find(|(name, _)| *name == p) {
+        return Ok(format!("0000{n:04x}{BASE}"));
+    }
+    let hex: String = p.chars().filter(|c| *c != '-').collect();
+    if p.len() == 36 && hex.len() == 32 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Ok(p);
+    }
+    Err(Error::Invalid(format!("{profile} is neither a service the Plugin names nor a UUID")))
+}
+
 fn yes() -> bool {
     true
 }
@@ -201,15 +301,19 @@ fn now_ms() -> u64 {
 
 pub fn adapter_json(a: &Adapter) -> Value {
     json!({
-        "id": a.id, "address": a.address, "alias": a.alias, "powered": a.powered, "discovering": a.discovering,
-        "pairable": a.pairable, "discoverable": a.discoverable,
+        "id": a.id, "address": a.address, "alias": a.alias, "name": a.name, "powered": a.powered,
+        "discovering": a.discovering, "pairable": a.pairable, "discoverable": a.discoverable,
+        "discoverable_timeout": a.discoverable_timeout,
     })
 }
 
 pub fn device_json(d: &Device) -> Value {
+    let services: Vec<Value> = d.uuids.iter().map(|u| json!({ "uuid": u, "name": service_name(u) })).collect();
     json!({
         "address": d.address, "adapter": d.adapter, "alias": d.alias, "icon": d.icon, "paired": d.paired,
         "trusted": d.trusted, "blocked": d.blocked, "connected": d.connected, "rssi": d.rssi, "battery": d.battery,
+        "name": d.name, "class": d.class, "address_type": d.address_type, "legacy_pairing": d.legacy_pairing,
+        "tx_power": d.tx_power, "modalias": d.modalias, "services": services,
     })
 }
 
@@ -372,7 +476,10 @@ impl Bt {
             .map(|d| json!({ "address": d.address, "alias": d.alias, "icon": d.icon, "battery": d.battery }))
             .collect();
         let adapter = adapters.first().map(|a| {
-            json!({ "id": a.id, "address": a.address, "alias": a.alias, "powered": a.powered, "discovering": a.discovering, "pairable": a.pairable })
+            json!({
+                "id": a.id, "address": a.address, "alias": a.alias, "powered": a.powered, "discovering": a.discovering,
+                "pairable": a.pairable, "discoverable": a.discoverable, "discoverable_timeout": a.discoverable_timeout,
+            })
         });
         let next = json!({ "adapter": adapter, "connected": connected, "pairing": pairing });
         let record = {
@@ -582,16 +689,65 @@ impl Bt {
                 Ok(format!("paired with {a}"))
             }
             CONNECT => {
-                let i: AddressInput = input(command, payload)?;
+                let i: ConnectInput = input(command, payload)?;
                 let a = address(&i.address)?;
-                self.bluez()?.connect(&a).await?;
-                Ok(format!("connected to {a}"))
+                match i.profile.as_deref().map(service_uuid).transpose()? {
+                    Some(uuid) => {
+                        self.bluez()?.connect_profile(&a, &uuid).await?;
+                        Ok(format!("connected to {a} for {}", service_name(&uuid).unwrap_or(&uuid)))
+                    }
+                    None => {
+                        self.bluez()?.connect(&a).await?;
+                        Ok(format!("connected to {a}"))
+                    }
+                }
             }
             DISCONNECT => {
+                let i: ConnectInput = input(command, payload)?;
+                let a = address(&i.address)?;
+                match i.profile.as_deref().map(service_uuid).transpose()? {
+                    Some(uuid) => {
+                        self.bluez()?.disconnect_profile(&a, &uuid).await?;
+                        Ok(format!("disconnected from {a} for {}", service_name(&uuid).unwrap_or(&uuid)))
+                    }
+                    None => {
+                        self.bluez()?.disconnect(&a).await?;
+                        Ok(format!("disconnected from {a}"))
+                    }
+                }
+            }
+            PAIR_CANCEL => {
                 let i: AddressInput = input(command, payload)?;
                 let a = address(&i.address)?;
-                self.bluez()?.disconnect(&a).await?;
-                Ok(format!("disconnected from {a}"))
+                self.bluez()?.cancel_pairing(&a).await?;
+                Ok(format!("pairing with {a} cancelled"))
+            }
+            ADAPTER_SET => {
+                let i: AdapterSetInput = input(command, payload)?;
+                if i.discoverable_timeout.is_some_and(|t| t > DISCOVERABLE_MAX) {
+                    return Err(Error::Invalid(format!("an adapter is discoverable for {DISCOVERABLE_MAX} s at most, or 0 for as long as it is")));
+                }
+                let change = AdapterChange {
+                    alias: i.alias.as_deref().map(alias).transpose()?,
+                    discoverable: i.discoverable,
+                    discoverable_timeout: i.discoverable_timeout,
+                    pairable: i.pairable,
+                };
+                if change == AdapterChange::default() {
+                    return Err(Error::Invalid("the change names nothing to set".into()));
+                }
+                let adapter = self.bluez()?.set_adapter(i.adapter.as_deref(), &change).await?;
+                Ok(format!("{adapter} set"))
+            }
+            DEVICE_SET => {
+                let i: DeviceSetInput = input(command, payload)?;
+                let a = address(&i.address)?;
+                let change = DeviceChange { alias: i.alias.as_deref().map(alias).transpose()?, trusted: i.trusted, blocked: i.blocked };
+                if change == DeviceChange::default() {
+                    return Err(Error::Invalid("the change names nothing to set".into()));
+                }
+                self.bluez()?.set_device(&a, &change).await?;
+                Ok(format!("{a} set"))
             }
             TRUST => {
                 let i: TrustInput = input(command, payload)?;

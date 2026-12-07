@@ -78,10 +78,33 @@ pub struct Adapter {
     pub id: String,
     pub address: String,
     pub alias: String,
+    /// The name the system gave it, which the alias stands for until one is set.
+    pub name: String,
     pub powered: bool,
     pub discovering: bool,
     pub pairable: bool,
     pub discoverable: bool,
+    /// Seconds it stays discoverable once made so; 0 for as long as it is.
+    pub discoverable_timeout: u32,
+}
+
+/// What a change to an adapter sets: each field left out stays as it is.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AdapterChange {
+    /// The name other devices see; "" for the system's own again.
+    pub alias: Option<String>,
+    pub discoverable: Option<bool>,
+    pub discoverable_timeout: Option<u32>,
+    pub pairable: Option<bool>,
+}
+
+/// What a change to a device sets: each field left out stays as it is.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DeviceChange {
+    /// The name it is shown under; "" for the one it states again.
+    pub alias: Option<String>,
+    pub trusted: Option<bool>,
+    pub blocked: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -100,6 +123,20 @@ pub struct Device {
     pub rssi: Option<i16>,
     /// Where the device reports one.
     pub battery: Option<u8>,
+    /// The name the device states, which the alias stands for until one is set.
+    pub name: Option<String>,
+    /// The class of device it states, which says what it is where its icon does not: 0 where none.
+    pub class: u32,
+    /// `public` or `random`.
+    pub address_type: String,
+    /// Paired with a PIN, by Bluetooth before 2.1: a pairing with no passkey shown.
+    pub legacy_pairing: bool,
+    /// The power it advertises it transmits at, in dBm, while it is in range of a discovery.
+    pub tx_power: Option<i16>,
+    /// Its vendor and product, as `usb:v046Dp0327d0100`.
+    pub modalias: Option<String>,
+    /// The services it offers, as the UUIDs BlueZ resolved.
+    pub uuids: Vec<String>,
 }
 
 /// What the agent was asked.
@@ -167,6 +204,14 @@ pub trait BluetoothBackend: Send + Sync + 'static {
     async fn disconnect(&self, address: &str) -> Result<(), BtError>;
     async fn set_trusted(&self, address: &str, trusted: bool) -> Result<(), BtError>;
     async fn forget(&self, address: &str) -> Result<(), BtError>;
+    /// Sets what the change names on that adapter, or the first; returns the adapter's name.
+    async fn set_adapter(&self, adapter: Option<&str>, change: &AdapterChange) -> Result<String, BtError>;
+    async fn set_device(&self, address: &str, change: &DeviceChange) -> Result<(), BtError>;
+    /// Connects one service of the device, by its UUID, as BlueZ's `ConnectProfile`.
+    async fn connect_profile(&self, address: &str, uuid: &str) -> Result<(), BtError>;
+    async fn disconnect_profile(&self, address: &str, uuid: &str) -> Result<(), BtError>;
+    /// Gives up a pairing in flight with the device.
+    async fn cancel_pairing(&self, address: &str) -> Result<(), BtError>;
     /// Says that something changed, without saying what: the caller reads again.
     fn subscribe(&self) -> broadcast::Receiver<()>;
 }
@@ -346,6 +391,21 @@ impl Bluez {
         p.call::<_, _, ()>(method, &()).await?;
         Ok(())
     }
+
+    async fn profile_call(&self, address: &str, method: &str, uuid: &str) -> Result<(), BtError> {
+        let path = self.device_path(address).await?;
+        let p = zbus::Proxy::new(&self.conn, BLUEZ, path.as_str(), DEVICE).await?;
+        p.call::<_, _, ()>(method, &(uuid,)).await?;
+        Ok(())
+    }
+
+    /// Sets one property of an object of BlueZ's.
+    async fn set(&self, path: &str, interface: &str, name: &str, value: zvariant::Value<'_>) -> Result<(), BtError> {
+        let props = zbus::fdo::PropertiesProxy::builder(&self.conn).destination(BLUEZ)?.path(path)?.build().await?;
+        let iface = zbus::names::InterfaceName::try_from(interface).map_err(|e| BtError::Bus(e.to_string()))?;
+        props.set(iface, name, value).await?;
+        Ok(())
+    }
 }
 
 /// Every signal BlueZ sends under its objects — a property changed, an object added or removed — is one
@@ -374,10 +434,12 @@ impl BluetoothBackend for Bluez {
                     id: path.as_str().rsplit('/').next().unwrap_or_default().to_string(),
                     address: get(a, "Address").unwrap_or_default(),
                     alias: get(a, "Alias").unwrap_or_default(),
+                    name: get(a, "Name").unwrap_or_default(),
                     powered: get(a, "Powered").unwrap_or(false),
                     discovering: get(a, "Discovering").unwrap_or(false),
                     pairable: get(a, "Pairable").unwrap_or(false),
                     discoverable: get(a, "Discoverable").unwrap_or(false),
+                    discoverable_timeout: get(a, "DiscoverableTimeout").unwrap_or(0),
                 })
             })
             .collect();
@@ -404,6 +466,13 @@ impl BluetoothBackend for Bluez {
                     connected: get(d, "Connected").unwrap_or(false),
                     rssi: get(d, "RSSI"),
                     battery: ifaces.get(BATTERY).and_then(|b| get(b, "Percentage")),
+                    name: get(d, "Name"),
+                    class: get(d, "Class").unwrap_or(0),
+                    address_type: get(d, "AddressType").unwrap_or_default(),
+                    legacy_pairing: get(d, "LegacyPairing").unwrap_or(false),
+                    tx_power: get(d, "TxPower"),
+                    modalias: get(d, "Modalias"),
+                    uuids: get(d, "UUIDs").unwrap_or_default(),
                 })
             })
             .collect();
@@ -453,10 +522,7 @@ impl BluetoothBackend for Bluez {
 
     async fn set_trusted(&self, address: &str, trusted: bool) -> Result<(), BtError> {
         let path = self.device_path(address).await?;
-        let props = zbus::fdo::PropertiesProxy::builder(&self.conn).destination(BLUEZ)?.path(path.as_str())?.build().await?;
-        let iface = zbus::names::InterfaceName::try_from(DEVICE).map_err(|e| BtError::Bus(e.to_string()))?;
-        props.set(iface, "Trusted", zvariant::Value::from(trusted)).await?;
-        Ok(())
+        self.set(path.as_str(), DEVICE, "Trusted", zvariant::Value::from(trusted)).await
     }
 
     async fn forget(&self, address: &str) -> Result<(), BtError> {
@@ -466,6 +532,52 @@ impl BluetoothBackend for Bluez {
         let p = zbus::Proxy::new(&self.conn, BLUEZ, adapter.as_str(), ADAPTER).await?;
         p.call::<_, _, ()>("RemoveDevice", &(&device,)).await?;
         Ok(())
+    }
+
+    async fn set_adapter(&self, adapter: Option<&str>, change: &AdapterChange) -> Result<String, BtError> {
+        let path = self.adapter_path(adapter).await?;
+        let at = path.as_str();
+        if let Some(alias) = &change.alias {
+            self.set(at, ADAPTER, "Alias", zvariant::Value::from(alias.as_str())).await?;
+        }
+        // The timeout first: made discoverable, the adapter counts from the one it holds.
+        if let Some(t) = change.discoverable_timeout {
+            self.set(at, ADAPTER, "DiscoverableTimeout", zvariant::Value::from(t)).await?;
+        }
+        if let Some(on) = change.discoverable {
+            self.set(at, ADAPTER, "Discoverable", zvariant::Value::from(on)).await?;
+        }
+        if let Some(on) = change.pairable {
+            self.set(at, ADAPTER, "Pairable", zvariant::Value::from(on)).await?;
+        }
+        Ok(at.rsplit('/').next().unwrap_or_default().to_string())
+    }
+
+    async fn set_device(&self, address: &str, change: &DeviceChange) -> Result<(), BtError> {
+        let path = self.device_path(address).await?;
+        let at = path.as_str();
+        if let Some(alias) = &change.alias {
+            self.set(at, DEVICE, "Alias", zvariant::Value::from(alias.as_str())).await?;
+        }
+        if let Some(on) = change.trusted {
+            self.set(at, DEVICE, "Trusted", zvariant::Value::from(on)).await?;
+        }
+        if let Some(on) = change.blocked {
+            self.set(at, DEVICE, "Blocked", zvariant::Value::from(on)).await?;
+        }
+        Ok(())
+    }
+
+    async fn connect_profile(&self, address: &str, uuid: &str) -> Result<(), BtError> {
+        self.profile_call(address, "ConnectProfile", uuid).await
+    }
+
+    async fn disconnect_profile(&self, address: &str, uuid: &str) -> Result<(), BtError> {
+        self.profile_call(address, "DisconnectProfile", uuid).await
+    }
+
+    async fn cancel_pairing(&self, address: &str) -> Result<(), BtError> {
+        self.device_call(address, "CancelPairing").await
     }
 
     fn subscribe(&self) -> broadcast::Receiver<()> {

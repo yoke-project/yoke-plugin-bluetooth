@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use bluetooth::backend::{Adapter, Ask, BluetoothBackend, BtError, Device, Kind, Reply};
+use bluetooth::backend::{Adapter, AdapterChange, Ask, BluetoothBackend, BtError, Device, DeviceChange, Kind, Reply};
 use bluetooth::plugin::*;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -27,18 +27,27 @@ struct Fake {
     asks: Mutex<Kind>,
     got: Mutex<Option<Reply>>,
     changed: broadcast::Sender<()>,
+    /// What was asked of BlueZ beyond reading and pairing, one line each.
+    did: Mutex<Vec<String>>,
 }
 
 impl Fake {
     fn new() -> (Arc<Fake>, mpsc::Receiver<Ask>) {
         let (agent, asked) = mpsc::channel(4);
         let f = Fake {
-            devices: Mutex::new(vec![device(HEADSET, "Headset", true, true, None), device(KEYBOARD, "Keyboard", false, false, Some(-60))]),
+            devices: Mutex::new(vec![
+                Device {
+                    uuids: vec!["0000110b-0000-1000-8000-00805f9b34fb".into(), "00000000-deca-fade-deca-deafdecacaff".into()],
+                    ..device(HEADSET, "Headset", true, true, None)
+                },
+                device(KEYBOARD, "Keyboard", false, false, Some(-60)),
+            ]),
             discovering: Mutex::new(false),
             agent,
             asks: Mutex::new(Kind::Confirm { passkey: 42 }),
             got: Mutex::new(None),
             changed: broadcast::channel(4).0,
+            did: Mutex::new(vec![]),
         };
         (Arc::new(f), asked)
     }
@@ -47,7 +56,7 @@ impl Fake {
 #[async_trait]
 impl BluetoothBackend for Fake {
     async fn adapters(&self) -> Result<Vec<Adapter>, BtError> {
-        Ok(vec![Adapter { id: "hci0".into(), address: "F8:89:D2:15:A2:58".into(), alias: "host".into(), powered: true, discovering: *self.discovering.lock().unwrap(), pairable: true, discoverable: false }])
+        Ok(vec![Adapter { id: "hci0".into(), address: "F8:89:D2:15:A2:58".into(), alias: "host".into(), powered: true, discovering: *self.discovering.lock().unwrap(), pairable: true, discoverable: false, ..Default::default() }])
     }
     async fn devices(&self) -> Result<Vec<Device>, BtError> {
         Ok(self.devices.lock().unwrap().clone())
@@ -94,6 +103,26 @@ impl BluetoothBackend for Fake {
         Ok(())
     }
     async fn forget(&self, _address: &str) -> Result<(), BtError> {
+        Ok(())
+    }
+    async fn set_adapter(&self, adapter: Option<&str>, change: &AdapterChange) -> Result<String, BtError> {
+        self.did.lock().unwrap().push(format!("adapter {adapter:?} {change:?}"));
+        Ok(adapter.unwrap_or("hci0").into())
+    }
+    async fn set_device(&self, address: &str, change: &DeviceChange) -> Result<(), BtError> {
+        self.did.lock().unwrap().push(format!("device {address} {change:?}"));
+        Ok(())
+    }
+    async fn connect_profile(&self, address: &str, uuid: &str) -> Result<(), BtError> {
+        self.did.lock().unwrap().push(format!("connect {address} {uuid}"));
+        Ok(())
+    }
+    async fn disconnect_profile(&self, address: &str, uuid: &str) -> Result<(), BtError> {
+        self.did.lock().unwrap().push(format!("disconnect {address} {uuid}"));
+        Ok(())
+    }
+    async fn cancel_pairing(&self, address: &str) -> Result<(), BtError> {
+        self.did.lock().unwrap().push(format!("cancel {address}"));
         Ok(())
     }
     fn subscribe(&self) -> broadcast::Receiver<()> {
@@ -325,4 +354,64 @@ async fn without_bluez_every_question_and_command_is_failed_with_the_reason() {
     let said = core.take();
     assert!(said[0].starts_with("fail unavailable: "), "{said:?}");
     assert!(said[1].starts_with("ack Failed: unavailable: "), "{said:?}");
+}
+
+#[tokio::test]
+async fn a_device_states_its_services_by_the_names_a_person_knows() {
+    let (fake, _asked) = Fake::new();
+    let core = Core::default();
+    let bt = Bt::new(Ok(fake.clone()));
+    handle(&core, &question(DEVICES), &bt).await.unwrap();
+    let answer = json_of(&core.take()[0], 1);
+    let services = &answer["devices"][0]["services"];
+    assert_eq!(services[0], json!({ "uuid": "0000110b-0000-1000-8000-00805f9b34fb", "name": "a2dp-sink" }));
+    assert_eq!(services[1]["name"], Value::Null, "a vendor's own service has no name");
+    assert_eq!(service_name("0000180F-0000-1000-8000-00805F9B34FB"), Some("battery"));
+}
+
+#[tokio::test]
+async fn one_service_alone_is_connected_by_its_name_or_its_uuid() {
+    let (fake, _asked) = Fake::new();
+    let core = Core::default();
+    let bt = Bt::new(Ok(fake.clone()));
+    handle(&core, &command("c-1", CONNECT, json!({ "address": HEADSET, "profile": "a2dp-sink" })), &bt).await.unwrap();
+    handle(&core, &command("c-2", DISCONNECT, json!({ "address": HEADSET, "profile": "0000111E-0000-1000-8000-00805F9B34FB" })), &bt).await.unwrap();
+    handle(&core, &command("c-3", CONNECT, json!({ "address": HEADSET, "profile": "speakers" })), &bt).await.unwrap();
+    let said = core.take();
+    assert_eq!(said[0], format!("ack Done: connected to {HEADSET} for a2dp-sink"));
+    assert_eq!(said[1], format!("ack Done: disconnected from {HEADSET} for hfp-hf"));
+    assert!(said[2].starts_with("ack Failed: invalid: speakers is neither"), "{said:?}");
+    assert_eq!(
+        *fake.did.lock().unwrap(),
+        vec![
+            format!("connect {HEADSET} 0000110b-0000-1000-8000-00805f9b34fb"),
+            format!("disconnect {HEADSET} 0000111e-0000-1000-8000-00805f9b34fb"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_adapter_and_a_device_are_set_as_the_change_names_and_no_further() {
+    let (fake, _asked) = Fake::new();
+    let core = Core::default();
+    let bt = Bt::new(Ok(fake.clone()));
+    let set = |id: &str, t: &str, p: Value| command(id, t, p);
+    handle(&core, &set("c-1", ADAPTER_SET, json!({ "alias": " desk ", "discoverable": true, "discoverable_timeout": 180 })), &bt).await.unwrap();
+    handle(&core, &set("c-2", ADAPTER_SET, json!({ "discoverable_timeout": 90_000 })), &bt).await.unwrap();
+    handle(&core, &set("c-3", ADAPTER_SET, json!({})), &bt).await.unwrap();
+    handle(&core, &set("c-4", DEVICE_SET, json!({ "address": HEADSET, "alias": "", "blocked": true })), &bt).await.unwrap();
+    handle(&core, &set("c-5", DEVICE_SET, json!({ "address": HEADSET, "alias": "a\u{7}b" })), &bt).await.unwrap();
+    handle(&core, &set("c-6", PAIR_CANCEL, json!({ "address": KEYBOARD })), &bt).await.unwrap();
+    let said = core.take();
+    assert_eq!(said[0], "ack Done: hci0 set");
+    assert!(said[1].starts_with("ack Failed: invalid: an adapter is discoverable for 86400 s at most"), "{said:?}");
+    assert_eq!(said[2], "ack Failed: invalid: the change names nothing to set");
+    assert_eq!(said[3], format!("ack Done: {HEADSET} set"));
+    assert!(said[4].starts_with("ack Failed: invalid: an alias is 248 bytes at most"), "{said:?}");
+    assert_eq!(said[5], format!("ack Done: pairing with {KEYBOARD} cancelled"));
+    let did = fake.did.lock().unwrap().clone();
+    assert_eq!(did[0], format!("adapter None {:?}", AdapterChange { alias: Some("desk".into()), discoverable: Some(true), discoverable_timeout: Some(180), pairable: None }));
+    assert_eq!(did[1], format!("device {HEADSET} {:?}", DeviceChange { alias: Some(String::new()), trusted: None, blocked: Some(true) }));
+    assert_eq!(did[2], format!("cancel {KEYBOARD}"));
+    assert_eq!(did.len(), 3);
 }
