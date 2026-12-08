@@ -7,6 +7,8 @@ streams:
     tolerates_loss: true
   - id: bluetooth.scan
     tolerates_loss: true
+  - id: bluetooth.transfers
+    tolerates_loss: true
 commands:
   - id: bluetooth.power
   - id: bluetooth.pair
@@ -18,16 +20,22 @@ commands:
   - id: bluetooth.pair.cancel
   - id: bluetooth.adapter.set
   - id: bluetooth.device.set
+  - id: bluetooth.send
+  - id: bluetooth.transfer.cancel
+  - id: bluetooth.transfer.answer
 queries:
   - id: bluetooth.status
   - id: bluetooth.adapters
   - id: bluetooth.devices
+  - id: bluetooth.transfers
 occurrences:
   - id: bluetooth.device.connected
   - id: bluetooth.device.disconnected
   - id: bluetooth.pairing.request
   - id: bluetooth.pairing.display
   - id: bluetooth.job.finished
+  - id: bluetooth.transfer.request
+  - id: bluetooth.transfer.finished
 capabilities:
   - name: query.bluetooth.status.answer
     governs:
@@ -38,6 +46,9 @@ capabilities:
   - name: query.bluetooth.devices.answer
     governs:
       query: bluetooth.devices
+  - name: query.bluetooth.transfers.answer
+    governs:
+      query: bluetooth.transfers
   - name: command.bluetooth.power.accept
     governs:
       command: bluetooth.power
@@ -68,6 +79,15 @@ capabilities:
   - name: command.bluetooth.device.set.accept
     governs:
       command: bluetooth.device.set
+  - name: command.bluetooth.send.accept
+    governs:
+      command: bluetooth.send
+  - name: command.bluetooth.transfer.cancel.accept
+    governs:
+      command: bluetooth.transfer.cancel
+  - name: command.bluetooth.transfer.answer.accept
+    governs:
+      command: bluetooth.transfer.answer
   - name: stream.bluetooth.status.publish
     governs:
       stream: bluetooth.status
@@ -77,6 +97,9 @@ capabilities:
   - name: stream.bluetooth.scan.publish
     governs:
       stream: bluetooth.scan
+  - name: stream.bluetooth.transfers.publish
+    governs:
+      stream: bluetooth.transfers
   - name: event.bluetooth.device.connected.report
     governs:
       occurrence: bluetooth.device.connected
@@ -92,3 +115,9 @@ capabilities:
   - name: event.bluetooth.job.finished.report
     governs:
       occurrence: bluetooth.job.finished
+  - name: event.bluetooth.transfer.request.report
+    governs:
+      occurrence: bluetooth.transfer.request
+  - name: event.bluetooth.transfer.finished.report
+    governs:
+      occurrence: bluetooth.transfer.finished

@@ -2,6 +2,7 @@
 //! Plugin as BlueZ asks an agent — and a recorder for the Core.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bluetooth::backend::{Adapter, AdapterChange, Ask, BluetoothBackend, BtError, Device, DeviceChange, Kind, Reply};
@@ -414,4 +415,286 @@ async fn an_adapter_and_a_device_are_set_as_the_change_names_and_no_further() {
     assert_eq!(did[1], format!("device {HEADSET} {:?}", DeviceChange { alias: Some(String::new()), trusted: None, blocked: Some(true) }));
     assert_eq!(did[2], format!("cancel {KEYBOARD}"));
     assert_eq!(did.len(), 3);
+}
+
+// Files, against an obexd that is not there either.
+
+use bluetooth::obex::{Asked, Direction, ObexBackend, Offer, Transfer};
+use std::path::{Path, PathBuf};
+
+/// An obexd: what is sent is queued, and a test says how each transfer goes on.
+#[derive(Default)]
+struct FakeObex {
+    transfers: Mutex<Vec<Transfer>>,
+    sessions: Mutex<u32>,
+    cancelled: Mutex<Vec<String>>,
+}
+
+impl FakeObex {
+    fn set(&self, id: &str, status: &str, filename: Option<&Path>) {
+        for t in self.transfers.lock().unwrap().iter_mut().filter(|t| t.id == id) {
+            t.status = status.into();
+            t.transferred = t.size.unwrap_or(0);
+            if let Some(f) = filename {
+                t.filename = Some(f.display().to_string());
+            }
+        }
+    }
+    fn incoming(&self, id: &str, name: &str) {
+        self.transfers.lock().unwrap().push(Transfer {
+            id: id.into(),
+            direction: Direction::In,
+            address: HEADSET.into(),
+            name: name.into(),
+            size: Some(5),
+            transferred: 0,
+            status: "queued".into(),
+            filename: None,
+        });
+    }
+}
+
+#[async_trait]
+impl ObexBackend for FakeObex {
+    async fn send(&self, address: &str, files: &[String]) -> Result<Vec<String>, BtError> {
+        let session = {
+            let mut s = self.sessions.lock().unwrap();
+            *s += 1;
+            *s
+        };
+        let mut ids = vec![];
+        for (n, f) in files.iter().enumerate() {
+            let id = format!("client/session{session}/transfer{n}");
+            self.transfers.lock().unwrap().push(Transfer {
+                id: id.clone(),
+                direction: Direction::Out,
+                address: address.into(),
+                name: f.rsplit('/').next().unwrap().into(),
+                size: Some(5),
+                transferred: 0,
+                status: "queued".into(),
+                filename: Some(f.clone()),
+            });
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+    async fn cancel(&self, transfer: &str) -> Result<(), BtError> {
+        if !self.transfers.lock().unwrap().iter().any(|t| t.id == transfer && !t.ended()) {
+            return Err(BtError::NotFound(format!("no transfer {transfer} in flight")));
+        }
+        self.cancelled.lock().unwrap().push(transfer.into());
+        self.set(transfer, "cancelled", None);
+        Ok(())
+    }
+    async fn transfers(&self) -> Result<Vec<Transfer>, BtError> {
+        Ok(self.transfers.lock().unwrap().clone())
+    }
+    fn subscribe(&self) -> broadcast::Receiver<()> {
+        broadcast::channel(1).1
+    }
+}
+
+/// A directory of its own for one test, empty.
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("yoke-bluetooth-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn with_files(name: &str) -> (Arc<Fake>, Arc<FakeObex>, Arc<Bt>, PathBuf) {
+    let (fake, _asked) = Fake::new();
+    let obex = Arc::new(FakeObex::default());
+    let dir = scratch(name);
+    let files = Files { obex: Ok(obex.clone()), obex_root: dir.clone(), receive_dir: dir.join("Downloads") };
+    let bt = Bt::with_files(Ok(fake.clone()), files);
+    (fake, obex, bt, dir)
+}
+
+fn offer(transfer: &str, name: &str) -> (Asked, oneshot::Receiver<String>) {
+    let (tx, rx) = oneshot::channel();
+    (Asked::Offer(Offer { transfer: transfer.into(), address: HEADSET.into(), name: name.into(), size: Some(5), reply: tx }), rx)
+}
+
+#[test]
+fn a_name_offered_never_chooses_a_directory() {
+    assert_eq!(safe_name("../../.ssh/authorized_keys"), "authorized_keys");
+    assert_eq!(safe_name("C:\\Users\\me\\photo.jpg"), "photo.jpg");
+    assert_eq!(safe_name("a\u{0}b\nc.txt"), "abc.txt");
+    assert_eq!(safe_name(".."), "received");
+    assert_eq!(safe_name(""), "received");
+    assert!(safe_name(&"x".repeat(400)).len() <= 255);
+}
+
+#[tokio::test]
+async fn files_are_sent_by_path_and_each_one_is_checked_first() {
+    let (_fake, obex, bt, dir) = with_files("send");
+    let core = Core::default();
+    let file = dir.join("notes.txt");
+    std::fs::write(&file, "hello").unwrap();
+    let f = file.display().to_string();
+    handle(&core, &command("c-1", SEND, json!({ "address": HEADSET, "files": ["notes.txt"] })), &bt).await.unwrap();
+    handle(&core, &command("c-2", SEND, json!({ "address": HEADSET, "files": [dir.join("none").display().to_string()] })), &bt).await.unwrap();
+    handle(&core, &command("c-3", SEND, json!({ "address": HEADSET, "files": [dir.display().to_string()] })), &bt).await.unwrap();
+    handle(&core, &command("c-4", SEND, json!({ "address": HEADSET, "files": [] })), &bt).await.unwrap();
+    handle(&core, &command("c-5", SEND, json!({ "address": HEADSET, "files": [f, f] })), &bt).await.unwrap();
+    let said = core.take();
+    assert_eq!(said[0], "ack Failed: invalid: notes.txt is not an absolute path");
+    assert!(said[1].starts_with("ack Failed: invalid: ") && said[1].contains("none"), "{said:?}");
+    assert!(said[2].ends_with("is not a regular file"), "{said:?}");
+    assert_eq!(said[3], format!("ack Failed: invalid: bluetooth.send takes 1 to {FILES_MAX} files"));
+    assert_eq!(said[4], format!("ack Done: sending 2 files to {HEADSET}: client/session1/transfer0, client/session1/transfer1"));
+    assert_eq!(obex.transfers.lock().unwrap().len(), 2, "nothing was sent before every file was checked");
+}
+
+#[tokio::test]
+async fn a_transfer_is_followed_on_the_stream_and_its_end_reported_once() {
+    let (_fake, obex, bt, dir) = with_files("follow");
+    let core = Core::default();
+    let file = dir.join("notes.txt");
+    std::fs::write(&file, "hello").unwrap();
+    bt.refresh_files(&core).await.unwrap();
+    bt.activated(&core, TRANSFERS).await.unwrap();
+    assert_eq!(json_of(&core.take()[0], 2)["transfers"], json!([]));
+    handle(&core, &command("c-1", SEND, json!({ "address": HEADSET, "files": [file.display().to_string()] })), &bt).await.unwrap();
+    core.take();
+    bt.refresh_files(&core).await.unwrap();
+    let t = &json_of(&core.take()[0], 2)["transfers"][0];
+    assert_eq!((t["direction"].as_str(), t["status"].as_str(), t["alias"].as_str()), (Some("out"), Some("queued"), Some("Headset")));
+    assert_eq!(t["path"], file.display().to_string());
+
+    obex.set("client/session1/transfer0", "complete", None);
+    bt.refresh_files(&core).await.unwrap();
+    bt.refresh_files(&core).await.unwrap();
+    let said = core.take();
+    assert_eq!(said[0], format!("report {TRANSFER_FINISHED} 10: notes.txt sent to Headset ({HEADSET})"));
+    assert!(said[1].starts_with(&format!("emit {TRANSFERS} ")), "{said:?}");
+    assert_eq!(said.len(), 2, "an end is reported once, and an unchanged list is not emitted again: {said:?}");
+}
+
+#[tokio::test]
+async fn a_file_offered_asks_the_person_and_once_whole_lands_in_the_receiving_directory_over_nothing() {
+    let (_fake, obex, bt, dir) = with_files("receive");
+    let core = Core::default();
+    bt.refresh(&core).await.unwrap();
+    bt.refresh_files(&core).await.unwrap();
+    obex.incoming("server/session1/transfer0", "photo.jpg");
+    let (asked, reply) = offer("server/session1/transfer0", "photo.jpg");
+    bt.on_offer(&core, asked).await.unwrap();
+    assert_eq!(core.take()[0], format!("report {TRANSFER_REQUEST} 30: Headset ({HEADSET}) offers the file photo.jpg, 5 bytes (offer-1)"));
+    let detail = core.details.lock().unwrap().pop().unwrap();
+    assert_eq!((detail["request_id"].as_str(), detail["name"].as_str()), (Some("offer-1"), Some("photo.jpg")));
+    let s = status(&core, &bt).await;
+    assert_eq!((s["files"].as_bool(), s["offers"][0]["request_id"].as_str()), (Some(true), Some("offer-1")));
+
+    handle(&core, &command("c-1", TRANSFER_ANSWER, json!({ "request_id": "offer-9", "accept": true })), &bt).await.unwrap();
+    handle(&core, &command("c-2", TRANSFER_ANSWER, json!({ "request_id": "offer-1", "accept": true })), &bt).await.unwrap();
+    let said = core.take();
+    assert_eq!(said[0], "ack Failed: not_found: no file offered as offer-9 waits for an answer");
+    assert_eq!(said[1], "ack Done: offer-1: photo.jpg accepted");
+    let stored = reply.await.unwrap();
+    assert!(stored.starts_with("yoke-") && stored.ends_with("-photo.jpg") && !stored.contains('/'), "{stored}");
+    assert_eq!(status(&core, &bt).await["offers"], json!([]));
+
+    // obexd wrote it in its own directory; a file of that name is already in the receiving one.
+    let inbox = dir.join("Downloads");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(inbox.join("photo.jpg"), "older").unwrap();
+    let written = dir.join(&stored);
+    std::fs::write(&written, "fresh").unwrap();
+    obex.set("server/session1/transfer0", "complete", Some(&written));
+    bt.refresh_files(&core).await.unwrap();
+    let landed = inbox.join("photo (1).jpg");
+    assert_eq!(core.take()[0], format!("report {TRANSFER_FINISHED} 10: photo.jpg received from Headset ({HEADSET}), in {}", landed.display()));
+    assert_eq!(std::fs::read_to_string(&landed).unwrap(), "fresh");
+    assert_eq!(std::fs::read_to_string(inbox.join("photo.jpg")).unwrap(), "older", "nothing is written over");
+    assert!(!written.exists(), "the file left obexd's directory");
+    handle(&core, &question(TRANSFERS), &bt).await.unwrap();
+    assert_eq!(json_of(&core.take()[0], 1)["transfers"][0]["path"], landed.display().to_string());
+}
+
+#[tokio::test]
+async fn a_file_refused_is_refused_to_obexd_and_obexd_giving_up_takes_every_offer_out() {
+    let (_fake, _obex, bt, _dir) = with_files("refuse");
+    let core = Core::default();
+    bt.refresh(&core).await.unwrap();
+    let (asked, reply) = offer("server/session1/transfer0", "a.txt");
+    bt.on_offer(&core, asked).await.unwrap();
+    handle(&core, &command("c-1", TRANSFER_ANSWER, json!({ "request_id": "offer-1", "accept": false })), &bt).await.unwrap();
+    assert!(core.take().contains(&"ack Done: offer-1: a.txt refused".to_string()));
+    assert!(reply.await.is_err(), "obexd is answered with a refusal");
+
+    let (asked, reply) = offer("server/session2/transfer0", "b.txt");
+    bt.on_offer(&core, asked).await.unwrap();
+    bt.on_offer(&core, Asked::Cancel).await.unwrap();
+    assert_eq!(status(&core, &bt).await["offers"], json!([]));
+    assert!(reply.await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_no_one_answers_is_refused() {
+    let (_fake, _obex, bt, _dir) = with_files("wait");
+    let core = Core::default();
+    let (asked, reply) = offer("server/session1/transfer0", "a.txt");
+    bt.on_offer(&core, asked).await.unwrap();
+    tokio::time::sleep(OFFER_WAIT + Duration::from_secs(1)).await;
+    assert!(reply.await.is_err());
+    handle(&core, &command("c-1", TRANSFER_ANSWER, json!({ "request_id": "offer-1", "accept": true })), &bt).await.unwrap();
+    assert_eq!(core.take().pop().unwrap(), "ack Failed: not_found: no file offered as offer-1 waits for an answer");
+}
+
+#[tokio::test]
+async fn a_transfer_is_cancelled_by_its_id_and_ended_before_the_first_reading_is_not_reported() {
+    let (_fake, obex, bt, _dir) = with_files("cancel");
+    let core = Core::default();
+    obex.incoming("server/session1/transfer0", "old.txt");
+    obex.set("server/session1/transfer0", "complete", None);
+    obex.incoming("server/session2/transfer0", "new.txt");
+    bt.refresh_files(&core).await.unwrap();
+    handle(&core, &command("c-1", TRANSFER_CANCEL, json!({ "transfer_id": "server/session2/transfer0" })), &bt).await.unwrap();
+    handle(&core, &command("c-2", TRANSFER_CANCEL, json!({ "transfer_id": "server/session2/transfer0" })), &bt).await.unwrap();
+    bt.refresh_files(&core).await.unwrap();
+    let said = core.take();
+    assert_eq!(said[0], "ack Done: server/session2/transfer0 cancelled");
+    assert_eq!(said[1], "ack Failed: not_found: no transfer server/session2/transfer0 in flight");
+    assert_eq!(said[2], format!("report {TRANSFER_FINISHED} 30: new.txt with Headset ({HEADSET}): cancelled"));
+    assert_eq!(said.len(), 3, "old.txt ended before the Plugin looked: {said:?}");
+}
+
+#[tokio::test]
+async fn without_obexd_files_fail_with_the_reason_and_the_status_says_so() {
+    let (fake, _asked) = Fake::new();
+    let core = Core::default();
+    let bt = Bt::new(Ok(fake));
+    bt.refresh(&core).await.unwrap();
+    handle(&core, &command("c-1", SEND, json!({ "address": HEADSET, "files": ["/etc/hostname"] })), &bt).await.unwrap();
+    handle(&core, &question(TRANSFERS), &bt).await.unwrap();
+    let said = core.take();
+    assert!(said[0].starts_with("ack Failed: unavailable: "), "{said:?}");
+    assert!(said[1].starts_with("fail unavailable: "), "{said:?}");
+    assert_eq!(status(&core, &bt).await["files"], false);
+}
+
+#[tokio::test]
+async fn a_file_received_is_found_where_obexd_was_told_to_write_it_and_named_as_offered() {
+    let (_fake, obex, bt, dir) = with_files("unstated");
+    let core = Core::default();
+    bt.refresh_files(&core).await.unwrap();
+    // obexd states neither the name nor where it wrote a file it receives.
+    obex.incoming("server/session1/transfer0", "");
+    let (asked, reply) = offer("server/session1/transfer0", "IMG-1.jpg");
+    bt.on_offer(&core, asked).await.unwrap();
+    handle(&core, &question(TRANSFERS), &bt).await.unwrap();
+    let said = core.take();
+    assert_eq!(json_of(said.last().unwrap(), 1)["transfers"][0]["name"], "IMG-1.jpg", "{said:?}");
+    handle(&core, &command("c-1", TRANSFER_ANSWER, json!({ "request_id": "offer-1", "accept": true })), &bt).await.unwrap();
+    let stored = reply.await.unwrap();
+    std::fs::write(dir.join(&stored), "jpeg").unwrap();
+    obex.set("server/session1/transfer0", "complete", None);
+    core.take();
+    bt.refresh_files(&core).await.unwrap();
+    let landed = dir.join("Downloads").join("IMG-1.jpg");
+    assert_eq!(core.take()[0], format!("report {TRANSFER_FINISHED} 10: IMG-1.jpg received from Headset ({HEADSET}), in {}", landed.display()));
+    assert_eq!(std::fs::read_to_string(landed).unwrap(), "jpeg");
 }

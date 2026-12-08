@@ -16,10 +16,18 @@
 //! - **A device states the services it offers**, each by its UUID and, where it is one a person knows —
 //!   an audio sink, a headset, an input device — by a short name, which `bluetooth.connect` and
 //!   `bluetooth.disconnect` take as `profile` to connect that one alone.
+//! - **Files go to a device and come from one through BlueZ's `obexd`**, on the session bus: a file crosses
+//!   the contract as a path on this host, never as bytes. `bluetooth.send` names the device and the files;
+//!   `bluetooth.transfers` follows every transfer, in and out, while it flows. A file a device offers is
+//!   asked of the person as a pairing is — `bluetooth.transfer.request`, an entry under `offers` in the
+//!   status, `bluetooth.transfer.answer` — and refused when no one answers within [`OFFER_WAIT`]. A file
+//!   received lands in the receiving directory, under a name of its own where one is taken: nothing is
+//!   written over. Without `obexd` the rest of the Plugin works, and the status says `files: false`.
 //! - **Every occurrence carries its facts as JSON in its detail**, which is what an interface client
 //!   receives; the line is for the log. A PIN an answer carries is handed to BlueZ and written nowhere.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -31,6 +39,7 @@ use tokio::sync::oneshot;
 use yoke_sdk::plugin::{Capability, Command, Declaration, Event, Object, Outcome, Question, Severity, Stream, Unit};
 
 use crate::backend::{Adapter, AdapterChange, Ask, BluetoothBackend, BtError, Device, DeviceChange, Kind, Reply};
+use crate::obex::{Asked, Direction, ObexBackend, Offer, Transfer};
 
 pub const PLUGIN: &str = "com.yoke.bluetooth";
 pub const SCHEMA: u32 = 1;
@@ -38,7 +47,9 @@ pub const SCHEMA: u32 = 1;
 pub const STATUS: &str = "bluetooth.status";
 pub const ADAPTERS: &str = "bluetooth.adapters";
 pub const DEVICES: &str = "bluetooth.devices";
-pub const QUERIES: [&str; 3] = [STATUS, ADAPTERS, DEVICES];
+/// Every transfer in flight and the newest ended: a question, and a stream while it flows.
+pub const TRANSFERS: &str = "bluetooth.transfers";
+pub const QUERIES: [&str; 4] = [STATUS, ADAPTERS, DEVICES, TRANSFERS];
 
 pub const POWER: &str = "bluetooth.power";
 pub const PAIR: &str = "bluetooth.pair";
@@ -50,25 +61,37 @@ pub const ANSWER: &str = "bluetooth.pairing.answer";
 pub const PAIR_CANCEL: &str = "bluetooth.pair.cancel";
 pub const ADAPTER_SET: &str = "bluetooth.adapter.set";
 pub const DEVICE_SET: &str = "bluetooth.device.set";
-pub const COMMANDS: [&str; 10] =
-    [POWER, PAIR, CONNECT, DISCONNECT, TRUST, FORGET, ANSWER, PAIR_CANCEL, ADAPTER_SET, DEVICE_SET];
+pub const SEND: &str = "bluetooth.send";
+pub const TRANSFER_CANCEL: &str = "bluetooth.transfer.cancel";
+pub const TRANSFER_ANSWER: &str = "bluetooth.transfer.answer";
+pub const COMMANDS: [&str; 13] = [
+    POWER, PAIR, CONNECT, DISCONNECT, TRUST, FORGET, ANSWER, PAIR_CANCEL, ADAPTER_SET, DEVICE_SET, SEND, TRANSFER_CANCEL,
+    TRANSFER_ANSWER,
+];
 
 /// The devices in range that are not paired, while it flows; discovery runs as long.
 pub const SCAN: &str = "bluetooth.scan";
-pub const STREAMS: [&str; 3] = [STATUS, DEVICES, SCAN];
+pub const STREAMS: [&str; 4] = [STATUS, DEVICES, SCAN, TRANSFERS];
 
 pub const CONNECTED: &str = "bluetooth.device.connected";
 pub const DISCONNECTED: &str = "bluetooth.device.disconnected";
 pub const PAIRING_REQUEST: &str = "bluetooth.pairing.request";
 pub const PAIRING_DISPLAY: &str = "bluetooth.pairing.display";
 pub const JOB_FINISHED: &str = "bluetooth.job.finished";
-pub const OCCURRENCES: [&str; 5] = [CONNECTED, DISCONNECTED, PAIRING_REQUEST, PAIRING_DISPLAY, JOB_FINISHED];
+pub const TRANSFER_REQUEST: &str = "bluetooth.transfer.request";
+pub const TRANSFER_FINISHED: &str = "bluetooth.transfer.finished";
+pub const OCCURRENCES: [&str; 7] =
+    [CONNECTED, DISCONNECTED, PAIRING_REQUEST, PAIRING_DISPLAY, JOB_FINISHED, TRANSFER_REQUEST, TRANSFER_FINISHED];
 
 /// How long a command waits before it is acknowledged as accepted and still running: a pairing waits for
 /// a person.
 pub const COMMAND_WAIT: Duration = Duration::from_secs(25);
 /// How long a pairing request waits for its answer before it is rejected.
 pub const PAIRING_WAIT: Duration = Duration::from_secs(60);
+/// How long a file a device offers waits for its answer before it is refused.
+pub const OFFER_WAIT: Duration = Duration::from_secs(60);
+/// The most files one `bluetooth.send` takes.
+pub const FILES_MAX: usize = 64;
 
 pub fn declaration() -> Declaration {
     let answer = |q: &&str| Capability { name: format!("query.{q}.answer"), governs: Object::Query(q.to_string()) };
@@ -85,6 +108,7 @@ pub fn declaration() -> Declaration {
             // Each of these two is the whole picture again, so a lost one is made good by the next.
             Stream { id: DEVICES.into(), tolerates_loss: true, tolerates_reorder: false, max_frame: 0 },
             Stream { id: SCAN.into(), tolerates_loss: true, tolerates_reorder: false, max_frame: 0 },
+            Stream { id: TRANSFERS.into(), tolerates_loss: true, tolerates_reorder: false, max_frame: 0 },
         ],
         occurrences: OCCURRENCES.iter().map(|o| o.to_string()).collect(),
         capabilities: QUERIES
@@ -101,7 +125,7 @@ pub fn declaration() -> Declaration {
 #[derive(Debug)]
 pub enum Error {
     Invalid(String),
-    /// No pairing request of that identity waits.
+    /// No pairing request, file offered or transfer of that identity waits.
     NoRequest(String),
     Bt(BtError),
 }
@@ -282,6 +306,141 @@ pub struct AnswerInput {
     pub passkey: Option<u32>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendInput {
+    pub address: String,
+    /// Absolute paths of files on this host.
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransferInput {
+    pub transfer_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfferAnswerInput {
+    pub request_id: String,
+    pub accept: bool,
+}
+
+/// Each file to send: absolute, a regular file, and readable by the Plugin.
+fn files(list: &[String]) -> Result<Vec<String>, Error> {
+    if list.is_empty() || list.len() > FILES_MAX {
+        return Err(Error::Invalid(format!("bluetooth.send takes 1 to {FILES_MAX} files")));
+    }
+    list.iter()
+        .map(|f| {
+            let path = Path::new(f);
+            if !path.is_absolute() {
+                return Err(Error::Invalid(format!("{f} is not an absolute path")));
+            }
+            match std::fs::metadata(path) {
+                Ok(m) if m.is_file() => {}
+                Ok(_) => return Err(Error::Invalid(format!("{f} is not a regular file"))),
+                Err(e) => return Err(Error::Invalid(format!("{f}: {e}"))),
+            }
+            std::fs::File::open(path).map_err(|e| Error::Invalid(format!("{f}: {e}")))?;
+            Ok(f.clone())
+        })
+        .collect()
+}
+
+/// The name a file offered is stored under: its last component, with no control character and no path,
+/// at most 255 bytes; `received` where nothing is left.
+pub fn safe_name(offered: &str) -> String {
+    let last = offered.rsplit(['/', '\\']).next().unwrap_or_default();
+    let mut name: String = last.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string();
+    while name.len() > 255 {
+        name.pop();
+    }
+    if name.is_empty() || name == "." || name == ".." {
+        "received".into()
+    } else {
+        name
+    }
+}
+
+/// `name`, or `stem (n).ext` with the first `n` that is not taken.
+fn candidate(name: &str, n: u32) -> String {
+    if n == 0 {
+        return name.to_string();
+    }
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({n}).{ext}"),
+        _ => format!("{name} ({n})"),
+    }
+}
+
+/// Moves a file received into `dir` under `name`, never over a file there: a name taken gets a number.
+/// The file is linked in, then its first place removed; across file systems it is copied.
+pub fn deliver(from: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    for n in 0..10_000 {
+        let to = dir.join(candidate(name, n));
+        match std::fs::hard_link(from, &to) {
+            Ok(()) => {
+                std::fs::remove_file(from)?;
+                return Ok(to);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => match std::fs::OpenOptions::new().write(true).create_new(true).open(&to) {
+                Ok(mut out) => {
+                    let mut src = std::fs::File::open(from)?;
+                    std::io::copy(&mut src, &mut out)?;
+                    out.sync_all()?;
+                    std::fs::remove_file(from)?;
+                    return Ok(to);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            },
+        }
+    }
+    Err(std::io::Error::other(format!("every name for {name} is taken in {}", dir.display())))
+}
+
+/// The account's home: `HOME`, or the passwd entry of the account the Plugin runs as.
+fn home() -> PathBuf {
+    if let Some(h) = std::env::var_os("HOME") {
+        return PathBuf::from(h);
+    }
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0);
+    std::fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|p| {
+            p.lines().find_map(|l| {
+                let f: Vec<&str> = l.split(':').collect();
+                (f.len() > 5 && f[2] == uid.to_string()).then(|| PathBuf::from(f[5]))
+            })
+        })
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// The session's download directory: `XDG_DOWNLOAD_DIR`, else the one `user-dirs.dirs` names, else
+/// `~/Downloads`.
+pub fn downloads() -> PathBuf {
+    if let Some(d) = std::env::var_os("XDG_DOWNLOAD_DIR") {
+        return PathBuf::from(d);
+    }
+    let home = home();
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
+    let named = std::fs::read_to_string(config.join("user-dirs.dirs")).ok().and_then(|dirs| {
+        dirs.lines().find_map(|l| {
+            let v = l.trim().strip_prefix("XDG_DOWNLOAD_DIR=")?.trim_matches('"');
+            Some(match v.strip_prefix("$HOME") {
+                Some(rest) => home.join(rest.trim_start_matches('/')),
+                None => PathBuf::from(v),
+            })
+        })
+    });
+    named.unwrap_or_else(|| home.join("Downloads"))
+}
+
 /// An address, as BlueZ writes it: six pairs of hexadecimal digits, upper case.
 fn address(a: &str) -> Result<String, Error> {
     let up = a.trim().to_ascii_uppercase();
@@ -346,6 +505,59 @@ impl Pending {
     }
 }
 
+/// A file a device offers, waiting for the person.
+struct Waiting {
+    id: String,
+    offer: Offer,
+}
+
+impl Waiting {
+    fn json(&self, alias: Option<&str>) -> Value {
+        json!({
+            "request_id": self.id, "transfer_id": self.offer.transfer, "address": self.offer.address, "alias": alias,
+            "name": self.offer.name, "size": self.offer.size,
+        })
+    }
+}
+
+fn transfer_json(t: &Transfer, alias: Option<&str>, delivered: Option<&String>) -> Value {
+    // A file received is shown where it was delivered, never in obexd's own directory.
+    let path = match t.direction {
+        Direction::Out => t.filename.clone(),
+        Direction::In => delivered.cloned(),
+    };
+    json!({
+        "transfer_id": t.id, "direction": t.direction.name(), "address": t.address, "alias": alias, "name": t.name,
+        "size": t.size, "transferred": t.transferred, "status": t.status, "path": path,
+    })
+}
+
+#[derive(Debug, Clone)]
+struct Accepted {
+    name: String,
+    stored: String,
+}
+
+/// Where the Plugin moves files: `obexd`, the directory it writes what it receives in, and the one the
+/// files received land in.
+pub struct Files {
+    pub obex: Result<Arc<dyn ObexBackend>, BtError>,
+    pub obex_root: PathBuf,
+    pub receive_dir: PathBuf,
+}
+
+impl Files {
+    pub fn none(reason: &str) -> Files {
+        Files { obex: Err(BtError::Unavailable(reason.into())), obex_root: obex_root(), receive_dir: downloads() }
+    }
+}
+
+/// The directory `obexd` writes what it receives in, by default: `$XDG_CACHE_HOME/obexd`, else
+/// `~/.cache/obexd`.
+pub fn obex_root() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".cache")).join("obexd")
+}
+
 pub trait Acts {
     fn answer(&self, q: &Question, payload: Vec<u8>) -> impl std::future::Future<Output = Result<(), yoke_sdk::base::Error>>;
     fn fail(&self, q: &Question, code: &str, message: &str) -> impl std::future::Future<Output = Result<(), yoke_sdk::base::Error>>;
@@ -402,10 +614,28 @@ pub struct Bt {
     status_flows: AtomicBool,
     devices_flow: AtomicBool,
     scan_flows: AtomicBool,
+    pub files: Files,
+    /// The files offered, waiting for the person.
+    offers: Mutex<Vec<Waiting>>,
+    offered: AtomicU64,
+    /// The offers accepted, by transfer: the name the person will find the file under, and the one obexd
+    /// was told to write it under, in its own directory. obexd states neither for a transfer it receives.
+    accepted: Mutex<BTreeMap<String, Accepted>>,
+    /// The transfers whose end was reported, and where each file received was delivered.
+    ended: Mutex<BTreeSet<String>>,
+    delivered: Mutex<BTreeMap<String, String>>,
+    transfers: Mutex<String>,
+    transfers_flow: AtomicBool,
+    /// Whether the transfers were read once: those ended before are not reported.
+    transfers_read: AtomicBool,
 }
 
 impl Bt {
     pub fn new(backend: Backend) -> Arc<Bt> {
+        Bt::with_files(backend, Files::none("obexd was not looked for"))
+    }
+
+    pub fn with_files(backend: Backend, files: Files) -> Arc<Bt> {
         Arc::new(Bt {
             backend,
             status: Mutex::new(Status { sequence: 0, body: Value::Null, at: now_ms() }),
@@ -417,7 +647,23 @@ impl Bt {
             status_flows: AtomicBool::new(false),
             devices_flow: AtomicBool::new(false),
             scan_flows: AtomicBool::new(false),
+            files,
+            offers: Mutex::new(vec![]),
+            offered: AtomicU64::new(0),
+            accepted: Mutex::new(BTreeMap::new()),
+            ended: Mutex::new(BTreeSet::new()),
+            delivered: Mutex::new(BTreeMap::new()),
+            transfers: Mutex::new(String::new()),
+            transfers_flow: AtomicBool::new(false),
+            transfers_read: AtomicBool::new(false),
         })
+    }
+
+    fn obex(&self) -> Result<&dyn ObexBackend, Error> {
+        match &self.files.obex {
+            Ok(o) => Ok(o.as_ref()),
+            Err(e) => Err(Error::Bt(BtError::Unavailable(e.to_string()))),
+        }
     }
 
     fn bluez(&self) -> Result<&dyn BluetoothBackend, Error> {
@@ -432,6 +678,7 @@ impl Bt {
             STATUS => Some(&self.status_flows),
             DEVICES => Some(&self.devices_flow),
             SCAN => Some(&self.scan_flows),
+            TRANSFERS => Some(&self.transfers_flow),
             _ => None,
         }
     }
@@ -481,7 +728,10 @@ impl Bt {
                 "pairable": a.pairable, "discoverable": a.discoverable, "discoverable_timeout": a.discoverable_timeout,
             })
         });
-        let next = json!({ "adapter": adapter, "connected": connected, "pairing": pairing });
+        let offers: Vec<Value> = self.offers.lock().unwrap().iter().map(|w| w.json(alias(&w.offer.address).as_deref())).collect();
+        let next = json!({
+            "adapter": adapter, "connected": connected, "pairing": pairing, "files": self.files.obex.is_ok(), "offers": offers,
+        });
         let record = {
             let mut status = self.status.lock().unwrap();
             if status.body == next {
@@ -553,6 +803,9 @@ impl Bt {
         if stream == STATUS {
             let record = self.status.lock().unwrap().record();
             return u.emit(STATUS, record.to_string().into_bytes()).await;
+        }
+        if stream == TRANSFERS {
+            return self.emit_transfers(u, true).await;
         }
         let Ok(b) = &self.backend else { return Ok(()) };
         if stream == SCAN {
@@ -654,6 +907,180 @@ impl Bt {
         }
     }
 
+    /// What `obexd`'s agent was asked. A file offered waits in the status until it is answered, given up by
+    /// `obexd` or left too long, and is refused then.
+    pub async fn on_offer(self: &Arc<Self>, u: &impl Acts, asked: Asked) -> Result<(), yoke_sdk::base::Error> {
+        let offer = match asked {
+            // obexd gave up on every offer it asked: dropping their senders answers it.
+            Asked::Cancel => {
+                self.offers.lock().unwrap().clear();
+                return self.refresh(u).await;
+            }
+            Asked::Offer(offer) => offer,
+        };
+        let id = format!("offer-{}", self.offered.fetch_add(1, Ordering::Relaxed) + 1);
+        let alias = self.alias(&offer.address).await;
+        let waiting = Waiting { id: id.clone(), offer };
+        let mut detail = waiting.json(alias.as_deref());
+        detail["schema"] = json!(SCHEMA);
+        let from = match &alias {
+            Some(a) => format!("{a} ({})", waiting.offer.address),
+            None => waiting.offer.address.clone(),
+        };
+        let size = waiting.offer.size.map(|n| format!(", {n} bytes")).unwrap_or_default();
+        let line = format!("{from} offers the file {}{size} ({id})", waiting.offer.name);
+        self.offers.lock().unwrap().push(waiting);
+        let mut first = u.report(TRANSFER_REQUEST, 30, &line, detail).await;
+        let me = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(OFFER_WAIT).await;
+            // Dropped, the sender refuses the push; obexd then ends the transfer, which is read again.
+            me.offers.lock().unwrap().retain(|w| w.id != id);
+        });
+        first = first.and(self.refresh(u).await);
+        first
+    }
+
+    async fn alias(&self, address: &str) -> Option<String> {
+        let b = self.backend.as_ref().ok()?;
+        b.devices().await.ok()?.into_iter().find(|d| d.address.eq_ignore_ascii_case(address)).map(|d| d.alias)
+    }
+
+    /// Answers a file offered: accepted, obexd is told a name of its own to write it under, and the file
+    /// is delivered once it is whole.
+    fn answer_offer(&self, i: OfferAnswerInput) -> Result<String, Error> {
+        let waiting = {
+            let mut offers = self.offers.lock().unwrap();
+            let Some(at) = offers.iter().position(|w| w.id == i.request_id) else {
+                return Err(Error::NoRequest(format!("no file offered as {} waits for an answer", i.request_id)));
+            };
+            offers.remove(at)
+        };
+        let Waiting { id, offer } = waiting;
+        if !i.accept {
+            return Ok(format!("{id}: {} refused", offer.name));
+        }
+        let name = safe_name(&offer.name);
+        // obexd writes in its own directory under a name no other offer takes; the Plugin moves it.
+        let stored = format!("yoke-{}-{}", now_ms(), name);
+        self.accepted.lock().unwrap().insert(offer.transfer.clone(), Accepted { name: name.clone(), stored: stored.clone() });
+        let _ = offer.reply.send(stored);
+        Ok(format!("{id}: {name} accepted"))
+    }
+
+    async fn transfer_list(&self) -> Result<Vec<Value>, Error> {
+        let list = self.obex()?.transfers().await?;
+        let devices = match &self.backend {
+            Ok(b) => b.devices().await.unwrap_or_default(),
+            Err(_) => vec![],
+        };
+        let alias = |a: &str| devices.iter().find(|d| d.address.eq_ignore_ascii_case(a)).map(|d| d.alias.clone());
+        let delivered = self.delivered.lock().unwrap();
+        Ok(list.iter().map(|t| transfer_json(&self.named(t), alias(&t.address).as_deref(), delivered.get(&t.id))).collect())
+    }
+
+    /// A transfer received, with the name it was offered under: obexd does not state it.
+    fn named(&self, t: &Transfer) -> Transfer {
+        if !t.name.is_empty() {
+            return t.clone();
+        }
+        let name = self.accepted.lock().unwrap().get(&t.id).map(|a| a.name.clone()).or_else(|| {
+            self.offers.lock().unwrap().iter().find(|w| w.offer.transfer == t.id).map(|w| safe_name(&w.offer.name))
+        });
+        Transfer { name: name.unwrap_or_default(), ..t.clone() }
+    }
+
+    async fn emit_transfers(&self, u: &impl Acts, always: bool) -> Result<(), yoke_sdk::base::Error> {
+        let list = match self.transfer_list().await {
+            Ok(list) => list,
+            Err(e) => {
+                let payload = json!({ "schema": SCHEMA, "at": now_ms(), "transfers": [], "error": message(&e) });
+                return u.emit(TRANSFERS, payload.to_string().into_bytes()).await;
+            }
+        };
+        let picture = Value::Array(list.clone()).to_string();
+        {
+            let mut last = self.transfers.lock().unwrap();
+            if !always && *last == picture {
+                return Ok(());
+            }
+            *last = picture;
+        }
+        u.emit(TRANSFERS, json!({ "schema": SCHEMA, "at": now_ms(), "transfers": list }).to_string().into_bytes()).await
+    }
+
+    /// Reads the transfers again: each one that ended since is reported, a file received and whole is
+    /// delivered first, and the stream is emitted where it flows. Those that ended before the first
+    /// reading are not reported.
+    pub async fn refresh_files(&self, u: &impl Acts) -> Result<(), yoke_sdk::base::Error> {
+        let Ok(obex) = &self.files.obex else { return Ok(()) };
+        let Ok(list) = obex.transfers().await else { return Ok(()) };
+        let quiet = !self.transfers_read.swap(true, Ordering::Relaxed);
+        let mut first = Ok(());
+        for t in list.iter().filter(|t| t.ended()) {
+            if !self.ended.lock().unwrap().insert(t.id.clone()) || quiet {
+                continue;
+            }
+            first = first.and(self.finished(u, t).await);
+        }
+        // Forget what obexd no longer holds.
+        {
+            let ids: BTreeSet<&String> = list.iter().map(|t| &t.id).collect();
+            self.ended.lock().unwrap().retain(|id| ids.contains(id));
+            self.delivered.lock().unwrap().retain(|id, _| ids.contains(id));
+            self.accepted.lock().unwrap().retain(|id, _| ids.contains(id));
+        }
+        if self.transfers_flow.load(Ordering::Relaxed) {
+            first = first.and(self.emit_transfers(u, false).await);
+        }
+        first
+    }
+
+    async fn finished(&self, u: &impl Acts, t: &Transfer) -> Result<(), yoke_sdk::base::Error> {
+        let t = &self.named(t);
+        let accepted = self.accepted.lock().unwrap().get(&t.id).cloned();
+        let mut status = t.status.clone();
+        let mut trouble = None;
+        if t.direction == Direction::In && status == "complete" {
+            // Where obexd wrote it: what it states, else the name it was told, in its own directory.
+            let written = t.filename.clone().map(PathBuf::from).or_else(|| accepted.as_ref().map(|a| self.files.obex_root.join(&a.stored)));
+            match (written, &accepted) {
+                (Some(from), Some(a)) => match deliver(&from, &self.files.receive_dir, &a.name) {
+                    Ok(to) => {
+                        self.delivered.lock().unwrap().insert(t.id.clone(), to.display().to_string());
+                    }
+                    Err(e) => {
+                        status = "error".into();
+                        trouble = Some(format!("not delivered to {}: {e}", self.files.receive_dir.display()));
+                    }
+                },
+                _ => {
+                    status = "error".into();
+                    trouble = Some("the file was not one accepted here".into());
+                }
+            }
+        }
+        let alias = self.alias(&t.address).await;
+        let delivered = self.delivered.lock().unwrap().get(&t.id).cloned();
+        let mut detail = transfer_json(&Transfer { status: status.clone(), ..t.clone() }, alias.as_deref(), delivered.as_ref());
+        detail["schema"] = json!(SCHEMA);
+        if let Some(why) = &trouble {
+            detail["error"] = json!(why);
+        }
+        let who = match &alias {
+            Some(a) => format!("{a} ({})", t.address),
+            None => t.address.clone(),
+        };
+        let (line, severity) = match (t.direction, status.as_str()) {
+            (Direction::In, "complete") => (format!("{} received from {who}, in {}", t.name, delivered.unwrap_or_default()), 10),
+            (Direction::Out, "complete") => (format!("{} sent to {who}", t.name), 10),
+            (Direction::In, "cancelled") | (Direction::Out, "cancelled") => (format!("{} with {who}: cancelled", t.name), 30),
+            (Direction::In, _) => (format!("{} from {who} not received{}", t.name, trouble.map(|w| format!(": {w}")).unwrap_or_default()), 50),
+            (Direction::Out, _) => (format!("{} not sent to {who}", t.name), 50),
+        };
+        u.report(TRANSFER_FINISHED, severity, &line, detail).await
+    }
+
     pub async fn answer(&self, query: &str, payload: &[u8]) -> Result<Vec<u8>, Error> {
         let _: NoInput = input(query, payload)?;
         let v = match query {
@@ -669,6 +1096,7 @@ impl Bt {
                 let d = self.bluez()?.devices().await?;
                 json!({ "schema": SCHEMA, "devices": d.iter().map(device_json).collect::<Vec<_>>() })
             }
+            TRANSFERS => json!({ "schema": SCHEMA, "transfers": self.transfer_list().await? }),
             other => return Err(Error::Invalid(format!("{other} is not a question of {PLUGIN}"))),
         };
         Ok(v.to_string().into_bytes())
@@ -765,6 +1193,23 @@ impl Bt {
                 let i: AnswerInput = input(command, payload)?;
                 self.answer_pairing(i)
             }
+            SEND => {
+                let i: SendInput = input(command, payload)?;
+                let a = address(&i.address)?;
+                let list = files(&i.files)?;
+                let ids = self.obex()?.send(&a, &list).await?;
+                let n = ids.len();
+                Ok(format!("sending {n} file{} to {a}: {}", if n == 1 { "" } else { "s" }, ids.join(", ")))
+            }
+            TRANSFER_CANCEL => {
+                let i: TransferInput = input(command, payload)?;
+                self.obex()?.cancel(&i.transfer_id).await?;
+                Ok(format!("{} cancelled", i.transfer_id))
+            }
+            TRANSFER_ANSWER => {
+                let i: OfferAnswerInput = input(command, payload)?;
+                self.answer_offer(i)
+            }
             other => Err(Error::Invalid(format!("{other} is not a command of {PLUGIN}"))),
         }
     }
@@ -794,7 +1239,7 @@ pub async fn handle(u: &impl Acts, event: &Event, bt: &Arc<Bt>) -> Result<(), yo
                 }
             };
             // An answer changes the status: the request is no longer waiting.
-            if c.r#type == ANSWER {
+            if c.r#type == ANSWER || c.r#type == TRANSFER_ANSWER {
                 return first.and(bt.refresh(u).await);
             }
             first
